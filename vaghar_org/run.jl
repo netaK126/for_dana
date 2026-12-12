@@ -443,10 +443,10 @@ function main_standard(args, dataset, model_name, model_path, perturbation, pert
             # Full 4D (1,w,h,k) seed box so conv bound-propagation sees the
             # spatial dims (a flat seed used to collapse them on multi-channel
             # nets, e.g. CIFAR-10).
-            seed_lo_b, seed_hi_b = source_b_seed_box(perturbation, (1, w, h, k))
             println("Standard-mode boost: computing absolute zonotope bounds (Source B) on N1...")
-            compute_n2_bounds_zonotope_with_n1_tighten(nn, seed_lo_b, seed_hi_b)
-            println("  Source B bounds computed: $(length(n2_abs_up_bounds)) ReLU layers")
+            compute_abs_bounds_both_copies(nn, perturbation, perturbation_size, w, h, k;
+                                           label = "Standard-mode boost")
+            println("  Source B bounds computed: $(length(n2_abs_up_bounds_clean)) ReLU layers")
         end
 
         for c_target in c_targets
@@ -821,14 +821,14 @@ function main_advanced_standard(args, dataset, model_name, model_path, perturbat
             # Load the drift information — how far N can stray from N_pre ([d_lo, d_hi] + N_pre's pre-activation bounds); shared by all class pairs, shifts every reused N_pre quantity below.
             load_n1_diff_bounds!(n1_state_dir; require_preact=use_zono_bounds, arithmetic=use_arith_bounds)
 
-            # Zonotope Bound Tightening: propagate a zonotope through N over the input
-            # box (the perturbed copy is bounded to the same box by every encoder),
-            # intersecting its bounds at each layer with N_pre's bounds shifted by the difference bounds.
+            # Zonotope Bound Tightening: propagate a zonotope through N over each copy's own input
+            # region, intersecting its bounds at each layer with N_pre's bounds shifted by that
+            # copy's difference bounds.
             if use_zono_bounds
-                seed_lo, seed_hi = source_b_seed_box(perturbation, (1, w, h, k))
                 println("Advanced-standard: computing N1-tightened absolute N2 zonotope (Source B)...")
-                compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
-                                                           use_n1_tighten=(zono_use_npre && !ablate_npre_bounds))
+                compute_abs_bounds_both_copies(nn2, perturbation, perturbation_size, w, h, k;
+                                               use_n1_tighten=(zono_use_npre && !ablate_npre_bounds),
+                                               label = "Advanced-standard")
             end
 
         end
@@ -1027,11 +1027,11 @@ function main_advanced_standard_n1(args, dataset, model_name, model_path, pertur
         # N2, not N1, and must not be intersected into N1's own bounds.
         clear_n2_abs_bounds()
         if args["nn1_zono_bounds"]
-            seed_lo_b, seed_hi_b = source_b_seed_box(perturbation, (1, w, h, k))
             println("Advanced-standard-N1: computing absolute zonotope bounds (Source B) on N1...")
-            compute_n2_bounds_zonotope_with_n1_tighten(nn1, seed_lo_b, seed_hi_b;
-                                                       use_n1_tighten=false)
-            println("  Source B bounds computed: $(length(n2_abs_up_bounds)) ReLU layers")
+            compute_abs_bounds_both_copies(nn1, perturbation, perturbation_size, w, h, k;
+                                           use_n1_tighten=false,
+                                           label = "Advanced-standard-N1")
+            println("  Source B bounds computed: $(length(n2_abs_up_bounds_clean)) ReLU layers")
         end
 
         # Compute and save diff bounds (needs both nn1 and nn2)
@@ -1096,9 +1096,10 @@ function main_advanced_standard_n1(args, dataset, model_name, model_path, pertur
             preact_path = joinpath(n1_state_dir, "n1_preact_bounds$(diff_sfx).bin")
             if !isfile(diff_bounds_path)
                 save_n1_diff_bounds(n1_state_dir; arithmetic=use_arith_bounds)
-            elseif !isfile(preact_path) && !isempty(n1_preact_up_bounds)
+            elseif !isfile(preact_path) && !isempty(n1_preact_up_bounds_clean)
                 # Old folder from before N_pre's pre-activation bounds were saved: add just that missing file, keep the existing difference bounds.
-                serialize(preact_path, (n1_preact_up_bounds, n1_preact_down_bounds))
+                # Same tuple save_n1_diff_bounds writes — this is the second writer of this file.
+                serialize(preact_path, n1_preact_tuple())
                 println("Advanced-standard-N1: preserved existing $(basename(diff_bounds_path)); wrote new $(basename(preact_path)) to $n1_state_dir")
             else
                 println("Advanced-standard-N1: preserved existing $(basename(diff_bounds_path)) + $(basename(preact_path)) at $n1_state_dir (partial-completion mode)")

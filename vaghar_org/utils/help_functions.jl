@@ -53,9 +53,14 @@ global relu_diff_up_bounds_clean::Vector   = []
 global relu_diff_down_bounds_clean::Vector = []
 global relu_diff_up_bounds_pert::Vector    = []
 global relu_diff_down_bounds_pert::Vector  = []
-# N_pre's pre-activation bounds [l, u] per neuron; shifted by the difference bounds wherever N reuses them.
-global n1_preact_up_bounds::Vector   = []
-global n1_preact_down_bounds::Vector = []
+# N_pre's pre-activation bounds [l, u] per neuron, shifted by the difference bounds wherever N
+# reuses them (Source A). Per copy for the same reason the difference bounds are: each is computed
+# over that copy's own input region. _pert is empty when the two regions coincide, and then both
+# copies read _clean.
+global n1_preact_up_bounds_clean::Vector   = []
+global n1_preact_down_bounds_clean::Vector = []
+global n1_preact_up_bounds_pert::Vector    = []
+global n1_preact_down_bounds_pert::Vector  = []
 
 # Retired transfer switch — permanently false; kept because the encoder (core_ops.jl) checks it.
 global no_n1_binaries_and_relaxtions_only_on_n2::Bool = false
@@ -81,9 +86,18 @@ global bound_n2_xp_using_composed::Bool = false
 # Retired transfer switch — permanently false; kept because the encoder (core_ops.jl) checks it.
 global constrain_n2_xp_via_n1_zonotope::Bool = false
 
-# Zonotope Bound Tightening's output: per-neuron pre-activation bounds from the zonotope propagated through the network over the input box (exact for both copies — every encoder bounds the perturbed input to the same box), intersected into each ReLU's [l, u] by the encoder; empty when --adv_std_zono_bounds / --nn1_zono_bounds is off.
-global n2_abs_up_bounds::Vector   = []
-global n2_abs_down_bounds::Vector = []
+# Zonotope Bound Tightening's output: per-neuron pre-activation bounds from a zonotope propagated
+# through the network, intersected into each ReLU's [l, u] by the encoder; empty when
+# --adv_std_zono_bounds / --nn1_zono_bounds is off. ONE PAIR PER COPY, because each is propagated
+# from that copy's own input region:
+#   _clean : over the clean copy's input box,  x  in the input domain
+#   _pert  : over the perturbed copy's region, x' = P(x,e), part of which the encoder pins to 0
+# _pert is empty when the two regions coincide (linf, brightness, contrast, patch), and then both
+# copies read _clean — the behaviour from before the split.
+global n2_abs_up_bounds_clean::Vector   = []
+global n2_abs_down_bounds_clean::Vector = []
+global n2_abs_up_bounds_pert::Vector    = []
+global n2_abs_down_bounds_pert::Vector  = []
 
 # Retired technique's bound arrays — permanently empty; kept because the encoder (core_ops.jl) checks them for every neuron.
 global n2_probe_up_bounds_org::Vector   = []
@@ -145,15 +159,20 @@ function clear_n1_neuron_bounds()
 end
 
 function clear_n2_abs_bounds()
-    global n2_abs_up_bounds   = Array{Float64}[]
-    global n2_abs_down_bounds = Array{Float64}[]
+    global n2_abs_up_bounds_clean   = Array{Float64}[]
+    global n2_abs_down_bounds_clean = Array{Float64}[]
+    global n2_abs_up_bounds_pert    = Array{Float64}[]
+    global n2_abs_down_bounds_pert  = Array{Float64}[]
 end
 
-# Drop the perturbed copy's difference zonotope. Every path that does not fill it must call this,
-# or a stale array from an earlier model/perturbation leaks in through the module globals.
+# Drop the perturbed copy's difference zonotope and the pre-activation bounds that go with it.
+# Every path that does not fill them must call this, or a stale array from an earlier
+# model/perturbation leaks in through the module globals.
 function clear_pert_diff_bounds!()
     global relu_diff_up_bounds_pert   = Array{Float64}[]
     global relu_diff_down_bounds_pert = Array{Float64}[]
+    global n1_preact_up_bounds_pert   = Array{Float64}[]
+    global n1_preact_down_bounds_pert = Array{Float64}[]
 end
 
 # The difference zonotope that applies to ONE copy. `version` is the encoder's network_version:
@@ -167,21 +186,23 @@ function diff_bounds_for(version::AbstractString)
     return (relu_diff_up_bounds_clean, relu_diff_down_bounds_clean)
 end
 
-# The envelope of both copies' difference zonotopes at one ReLU layer: the widest interval, so it
-# holds for EITHER copy. Any pass whose output is applied to both copies must use this rather than
-# diff_bounds_for — see compute_n2_bounds_zonotope_with_n1_tighten, whose bounds reach both copies.
-function diff_bounds_envelope_at(relu_layer_idx::Int)
-    up = vec(Float64.(relu_diff_up_bounds_clean[relu_layer_idx]))
-    dn = vec(Float64.(relu_diff_down_bounds_clean[relu_layer_idx]))
-    if !isempty(relu_diff_up_bounds_pert) && relu_layer_idx <= length(relu_diff_up_bounds_pert)
-        up_p = vec(Float64.(relu_diff_up_bounds_pert[relu_layer_idx]))
-        dn_p = vec(Float64.(relu_diff_down_bounds_pert[relu_layer_idx]))
-        if length(up_p) == length(up)
-            up = max.(up, up_p)
-            dn = min.(dn, dn_p)
-        end
+# N_pre's pre-activation bounds for ONE copy, same fallback rule as diff_bounds_for.
+# Returns (up, down).
+function n1_preact_for(version::AbstractString)
+    if version == "perturbation" && !isempty(n1_preact_up_bounds_pert)
+        return (n1_preact_up_bounds_pert, n1_preact_down_bounds_pert)
     end
-    return (up, dn)
+    return (n1_preact_up_bounds_clean, n1_preact_down_bounds_clean)
+end
+
+# The Zonotope Bound Tightening range for ONE copy, same fallback rule again: the perturbed pair
+# when it was computed, otherwise the clean pair, which is valid for both copies because the clean
+# input box contains the perturbed region. Returns (up, down).
+function abs_bounds_for(version::AbstractString)
+    if version == "perturbation" && !isempty(n2_abs_up_bounds_pert)
+        return (n2_abs_up_bounds_pert, n2_abs_down_bounds_pert)
+    end
+    return (n2_abs_up_bounds_clean, n2_abs_down_bounds_clean)
 end
 
 function clear_n2_relaxed_counters!()

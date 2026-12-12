@@ -15,10 +15,10 @@ function compute_n2_relax_decision!(threshold::Real)
 
     # Layer count and per-layer neuron counts, taken from whichever bound arrays this mode has: the difference bounds (transfer) or the zonotope bounds (no transfer).
     bounds_for_shape = !isempty(relu_diff_up_bounds_clean) ? relu_diff_up_bounds_clean :
-                       (!isempty(n2_abs_up_bounds)   ? n2_abs_up_bounds   : nothing)
+                       (!isempty(n2_abs_up_bounds_clean)   ? n2_abs_up_bounds_clean   : nothing)
     if bounds_for_shape === nothing
         println("compute_n2_relax_decision!: no shape source available " *
-                "(relu_diff_up_bounds_clean and n2_abs_up_bounds both empty) — " *
+                "(relu_diff_up_bounds_clean and n2_abs_up_bounds_clean both empty) — " *
                 "skipping decision precompute")
         return
     end

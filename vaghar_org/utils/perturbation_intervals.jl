@@ -216,6 +216,38 @@ function _prefix_bias_total(prefix, input_shape)
     return x
 end
 
+# Push a relocation map through an affine prefix and return the zonotope of A(Tx) over the input
+# box, bias-free. Writing x_i = mid_i + rad_i·η_i with η_i ∈ [-1,1] and g_i = A(T[:,i]):
+#     center[j] = Σ_i g_i[j]·mid_i,      gens[j, i] = g_i[j]·rad_i
+#
+# ONE GENERATOR COLUMN PER INPUT PIXEL. Summing the columns into an interval and re-diagonalizing
+# would give the identical range at this layer and then make every neuron independent, so a later
+# layer combining two neurons driven by the same pixel could no longer see them cancel. Both the
+# difference pass (which calls this once per network and subtracts) and the absolute pass (which
+# calls it once) go through here, so that construction exists in exactly one place.
+#
+# Also returns the interval hull of A(Tx), which callers that track a quantity as an interval
+# rather than a zonotope (N_pre's own pre-activation) use instead.
+function _folded_prefix_zonotope(prefix, input_map, lo_flat, hi_flat, in_shape)
+    nout = length(vec(_prefix_bias_total(prefix, in_shape)))
+    nin  = size(input_map, 2)
+    center = zeros(Float64, nout)
+    gens   = zeros(Float64, nout, nin)
+    hull_up = zeros(Float64, nout)
+    hull_dn = zeros(Float64, nout)
+    for i in 1:nin
+        col = reshape(Float64.(input_map[:, i]), in_shape)
+        g_i = vec(_geometric_prefix_linear_part(prefix, col))
+        mid_i = (lo_flat[i] + hi_flat[i]) / 2
+        rad_i = (hi_flat[i] - lo_flat[i]) / 2
+        center     .+= g_i .* mid_i
+        gens[:, i] .= g_i .* rad_i
+        hull_up .+= max.(g_i .* lo_flat[i], g_i .* hi_flat[i])
+        hull_dn .+= min.(g_i .* lo_flat[i], g_i .* hi_flat[i])
+    end
+    return (center, gens, hull_up, hull_dn)
+end
+
 # Perturbation-difference intervals [d_down, d_up] at every ReLU layer, for translation/rotation.
 function geometric_interval_diff_bounds(nn, TmI, input_shape)
     relu_up = Array{Float64}[]; relu_dn = Array{Float64}[]
@@ -450,15 +482,15 @@ function compute_diff_and_comp_bounds(nn1, nn2, I_pert_up_init, I_pert_down_init
     # ── Activation conditional-triangle relaxation (n2_org) ──────────────────
     # diff bounds: z_n2_org - z_n1_org, used with a_n1_org + N1 preact bounds
     global relu_diff_up_bounds_clean, relu_diff_down_bounds_clean
-    global n1_preact_up_bounds, n1_preact_down_bounds
+    global n1_preact_up_bounds_clean, n1_preact_down_bounds_clean
     # ── Perturbation conditional-triangle relaxation (n2_pert) ───────────────
     # composed bounds: (z_n2_pert - z_n1_org) = diff + pert
     global relu_comp_up_bounds, relu_comp_down_bounds
 
     relu_diff_up_bounds_clean   = Array{Float64}[]
     relu_diff_down_bounds_clean = Array{Float64}[]
-    n1_preact_up_bounds   = Array{Float64}[]
-    n1_preact_down_bounds = Array{Float64}[]
+    n1_preact_up_bounds_clean   = Array{Float64}[]
+    n1_preact_down_bounds_clean = Array{Float64}[]
     relu_comp_up_bounds   = Array{Float64}[]
     relu_comp_down_bounds = Array{Float64}[]
 
@@ -597,8 +629,8 @@ function compute_diff_and_comp_bounds(nn1, nn2, I_pert_up_init, I_pert_down_init
             # N1 preact bounds: used to form conditional intervals in core_ops.jl
             push!(relu_diff_up_bounds_clean,   copy(diff_up))
             push!(relu_diff_down_bounds_clean, copy(diff_down))
-            push!(n1_preact_up_bounds,   copy(n1_pre_up_cur))
-            push!(n1_preact_down_bounds, copy(n1_pre_down_cur))
+            push!(n1_preact_up_bounds_clean,   copy(n1_pre_up_cur))
+            push!(n1_preact_down_bounds_clean, copy(n1_pre_down_cur))
 
             # ── Perturbation conditional-triangle relaxation (n2_pert) ───────
             # composed bounds: z_n2_pert - z_n1_org = diff + pert (pre-activation)
@@ -668,7 +700,8 @@ function compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init
                                       input_map=nothing, target::Symbol=:clean)
     global relu_diff_up_bounds_clean, relu_diff_down_bounds_clean
     global relu_diff_up_bounds_pert,  relu_diff_down_bounds_pert
-    global n1_preact_up_bounds, n1_preact_down_bounds
+    global n1_preact_up_bounds_clean, n1_preact_down_bounds_clean
+    global n1_preact_up_bounds_pert,  n1_preact_down_bounds_pert
 
     (target == :clean || target == :pert) ||
         error("compute_diff_bounds_zonotope: target must be :clean or :pert, got $target")
@@ -722,42 +755,22 @@ function compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init
         lo_flat = vec(Float64.(dom_lo))
         hi_flat = vec(Float64.(dom_hi))
 
-        # Keep ONE GENERATOR COLUMN PER INPUT COORDINATE — do not collapse to an interval here.
-        # Writing x_i = mid_i + rad_i·η_i with η_i ∈ [-1,1],
-        #     center = Σ_i g_i·mid_i + Δb,   gens[:, i] = g_i·rad_i,   where g_i = ΔA(T[:,i]),
-        # which is the same shape of zonotope the unfolded path builds at its first Linear
-        # (ΔW * diagm(n1_radius)). Summing into an interval and re-diagonalizing would give the
-        # identical range HERE but make every neuron independent, so a later layer combining two
-        # neurons driven by the same pixel could no longer see their drift cancel.
+        # The drift's zonotope is the difference of the two networks' folded prefixes — same noise
+        # symbols (the input pixels), so subtracting the centers and the generator matrices is
+        # exact and keeps every correlation. N_pre's own pre-activation stays an interval, since
+        # the unfolded path tracks n1_act as one too.
         b1 = vec(_prefix_bias_total(prefix1, in_shape))
         b2 = vec(_prefix_bias_total(prefix2, in_shape))
-        nout = length(b1)
-        nin  = size(input_map, 2)
-        diff_center = zeros(Float64, nout)
-        diff_gens   = zeros(Float64, nout, nin)
-        a_up = zeros(Float64, nout)
-        a_dn = zeros(Float64, nout)
-        for i in 1:nin
-            col  = reshape(Float64.(input_map[:, i]), in_shape)
-            out1 = vec(_geometric_prefix_linear_part(prefix1, col))
-            out2 = vec(_geometric_prefix_linear_part(prefix2, col))
-            outΔ = out2 .- out1
-            mid_i = (lo_flat[i] + hi_flat[i]) / 2
-            rad_i = (hi_flat[i] - lo_flat[i]) / 2
-            diff_center    .+= outΔ .* mid_i
-            diff_gens[:, i] .= outΔ .* rad_i
-            # N_pre's own pre-activation stays an interval: the unfolded path tracks n1_act as an
-            # interval too, so a zonotope for it would have no consumer downstream.
-            a_up .+= max.(out1 .* lo_flat[i], out1 .* hi_flat[i])
-            a_dn .+= min.(out1 .* lo_flat[i], out1 .* hi_flat[i])
-        end
-        diff_center    .+= (b2 .- b1)
+        (c1, g1, a_up, a_dn) = _folded_prefix_zonotope(prefix1, input_map, lo_flat, hi_flat, in_shape)
+        (c2, g2, _, _)       = _folded_prefix_zonotope(prefix2, input_map, lo_flat, hi_flat, in_shape)
+        diff_center = (c2 .- c1) .+ (b2 .- b1)
+        diff_gens   = g2 .- g1
         n1_pre_up_cur   = a_up .+ b1
         n1_pre_down_cur = a_dn .+ b1
 
         # Read the interval off the zonotope, so the two representations can never disagree, and
         # bring the (unused) pert state to the right shape for the shared ReLU branch below.
-        n = nout
+        n = length(diff_center)
         abs_sum   = vec(sum(abs.(diff_gens), dims = 2))
         diff_up   = diff_center .+ abs_sum
         diff_down = diff_center .- abs_sum
@@ -976,14 +989,14 @@ function compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init
         println("  Final zonotope: $(size(diff_gens, 2)) generators")
     end
 
-    # Hand the result to the copy this pass was run for. Only the clean pass writes n1_preact_*:
-    # Source A pairs those with the ENVELOPE of both copies' difference bounds and applies the sum
-    # to both copies, so it needs the clean-domain pre-activations, not the perturbed ones.
+    # Hand BOTH results to the copy this pass was run for. N_pre's pre-activation bounds are per
+    # copy for the same reason the difference bounds are — each pass computed them over its own
+    # input region — and Source A pairs the two together, copy by copy.
     if target == :clean
         relu_diff_up_bounds_clean   = out_diff_up
         relu_diff_down_bounds_clean = out_diff_down
-        n1_preact_up_bounds         = out_pre_up
-        n1_preact_down_bounds       = out_pre_down
+        n1_preact_up_bounds_clean   = out_pre_up
+        n1_preact_down_bounds_clean = out_pre_down
     else
         # A length mismatch would silently shift every downstream relu_layer_idx lookup onto the
         # neighbouring layer, so refuse the result instead of storing it.
@@ -994,9 +1007,34 @@ function compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init
         end
         relu_diff_up_bounds_pert   = out_diff_up
         relu_diff_down_bounds_pert = out_diff_down
+        n1_preact_up_bounds_pert   = out_pre_up
+        n1_preact_down_bounds_pert = out_pre_down
     end
 
     println("compute_diff_bounds_zonotope [$tag]: populated $(length(out_diff_up)) ReLU layers")
+end
+
+# Zonotope Bound Tightening for BOTH copies: one pass over the clean input box, one over the
+# perturbed copy's own region. The second is skipped when the two regions coincide (linf,
+# brightness, contrast, patch), and then both copies read the clean bounds — the behaviour from
+# before the split. Used by every call site: standard-mode boost, advstd phase 1 and phase 2.
+function compute_abs_bounds_both_copies(nn, perturbation, perturbation_size, w::Int, h::Int, k::Int;
+                                        use_n1_tighten::Bool = true, label::String = "Zonotope")
+    clear_n2_abs_bounds()
+    in_shape = (1, w, h, k)
+    seed_lo, seed_hi = source_b_seed_box(perturbation, in_shape)
+    compute_n2_bounds_zonotope_with_n1_tighten(nn, seed_lo, seed_hi;
+                                               use_n1_tighten = use_n1_tighten, target = :clean)
+    p_lo, p_hi, geo_map, differs =
+        perturbed_input_seed(perturbation, perturbation_size, in_shape, w, h, k)
+    if differs
+        compute_n2_bounds_zonotope_with_n1_tighten(nn, p_lo, p_hi;
+                                                   use_n1_tighten = use_n1_tighten,
+                                                   input_map = geo_map, target = :pert)
+    else
+        println("$label: perturbed input region equals the clean one ($perturbation) — " *
+                "one value zonotope covers both copies")
+    end
 end
 
 # The input box shared by both network copies, mirroring the encoder's JuMP variable
@@ -1061,34 +1099,46 @@ end
 # layer starts tighter. Both steps over-approximate the network's true values, so
 # adding these bounds to the MIP preserves the optimum.
 function compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
-                                                    use_n1_tighten::Bool=true)
-    global n2_abs_up_bounds, n2_abs_down_bounds
-    global relu_diff_up_bounds_clean, relu_diff_down_bounds_clean
-    global n1_preact_up_bounds, n1_preact_down_bounds
+                                                    use_n1_tighten::Bool=true,
+                                                    input_map=nothing,
+                                                    target::Symbol=:clean)
+    global n2_abs_up_bounds_clean, n2_abs_down_bounds_clean
+    global n2_abs_up_bounds_pert,  n2_abs_down_bounds_pert
 
-    n2_abs_up_bounds   = Array{Float64}[]
-    n2_abs_down_bounds = Array{Float64}[]
+    (target == :clean || target == :pert) ||
+        error("compute_n2_bounds_zonotope_with_n1_tighten: target must be :clean or :pert, got $target")
+    # The copy this pass is for, in the encoder's own vocabulary, so Source A can ask the
+    # per-copy accessors for the matching quantities.
+    version = (target == :clean) ? "org" : "perturbation"
+    tag     = (target == :clean) ? "clean copy" : "perturbed copy"
+
+    out_up = Array{Float64}[]
+    out_dn = Array{Float64}[]
+
+    # Source A's two inputs, both taken for THIS copy: N_pre's pre-activation bounds over this
+    # copy's input region, and this copy's difference zonotope. Before the pass was split it had
+    # to use the envelope of both copies' difference bounds, since its output reached both.
+    (n1_pre_up_arr, n1_pre_dn_arr) = n1_preact_for(version)
+    (diff_up_arr,   diff_dn_arr)   = diff_bounds_for(version)
 
     # The N_pre intersection runs only when N_pre's bounds are actually loaded (transfer) AND use_n1_tighten allows it;
     # otherwise — without transfer, or under the zono_npre ablation — the pass is the plain zonotope, which is sound on its own.
     source_a_available = use_n1_tighten &&
-        !isempty(n1_preact_up_bounds) && !isempty(relu_diff_up_bounds_clean)
+        !isempty(n1_pre_up_arr) && !isempty(diff_up_arr)
     if !use_n1_tighten
-        println("compute_n2_bounds_zonotope_with_n1_tighten: N_pre tightening DISABLED (--adv_std_zono_npre=false); absolute N2 zonotope only")
+        println("compute_n2_bounds_zonotope_with_n1_tighten [$tag]: N_pre tightening DISABLED (--adv_std_zono_npre=false); absolute N2 zonotope only")
     end
-    if source_a_available && length(n1_preact_up_bounds) != length(relu_diff_up_bounds_clean)
-        println("compute_n2_bounds_zonotope_with_n1_tighten: n1_preact and relu_diff layer counts differ ($(length(n1_preact_up_bounds)) vs $(length(relu_diff_up_bounds_clean))), skipping Source A intersect (Source B = absolute zonotope only)")
+    if source_a_available && length(n1_pre_up_arr) != length(diff_up_arr)
+        println("compute_n2_bounds_zonotope_with_n1_tighten [$tag]: n1_preact and relu_diff layer counts differ ($(length(n1_pre_up_arr)) vs $(length(diff_up_arr))), skipping Source A intersect (Source B = absolute zonotope only)")
         source_a_available = false
     end
     if !source_a_available
-        println("compute_n2_bounds_zonotope_with_n1_tighten: Source A absent — propagating absolute zonotope only (standard-mode nn1 boost path)")
+        println("compute_n2_bounds_zonotope_with_n1_tighten [$tag]: Source A absent — propagating absolute zonotope only (standard-mode nn1 boost path)")
     end
 
-    # Seed the absolute-N2 input zonotope from the input box (source_b_seed_box).
-    # Both the clean-input (network_version="org") and perturbed-input
-    # (network_version="perturbation") copies live in this box — every encoder
-    # bounds v_x0 to the input domain — so a single set of bounds is exact for
-    # both; the consumer in core_ops.jl applies them to both.
+    # Seed this copy's input zonotope from its own region: source_b_seed_box for the clean copy,
+    # the pinned box from perturbed_input_seed for the perturbed one. The perturbed region is a
+    # subset of the clean box, which is what makes the split sound and never looser.
 
     # Running state
     zono_active = false               # zonotope representation is currently active
@@ -1100,8 +1150,35 @@ function compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
     abs_up   = Float64.(seed_hi)
     abs_down = Float64.(seed_lo)
 
+    # ── Folded relocation map (rotation): the perturbed copy's input is x' = T x, so the affine
+    # prefix computes A(Tx) — a linear function of x. Handle it exactly here with one generator
+    # column per input pixel, then resume the loop at the first ReLU. Biases come back once, from
+    # _prefix_bias_total, since _folded_prefix_zonotope is bias-free.
+    start_layer = 1
+    if input_map !== nothing
+        first_relu = findfirst(l -> occursin("ReLU", string(typeof(l))), nn2.layers)
+        first_relu === nothing &&
+            error("compute_n2_bounds_zonotope_with_n1_tighten: input_map given but the network has no ReLU layer")
+        in_shape = size(seed_hi)
+        prefix   = nn2.layers[1:first_relu-1]
+        # The free variable under a folded map is x over the CLEAN box, not x': T already carries
+        # the pinning, so seed_lo/seed_hi are deliberately unused on this path.
+        dom_lo, dom_hi = input_domain_shaped(in_shape)
+        (center, gens, _, _) =
+            _folded_prefix_zonotope(prefix, input_map, vec(Float64.(dom_lo)), vec(Float64.(dom_hi)), in_shape)
+        center    .+= vec(_prefix_bias_total(prefix, in_shape))
+        zono_active = true
+        abs_sum   = vec(sum(abs.(gens), dims = 2))
+        abs_up    = center .+ abs_sum
+        abs_down  = center .- abs_sum
+        start_layer = first_relu
+        println("  Zonotope [$tag]: relocation map folded into the affine prefix " *
+                "($(size(input_map, 2)) columns pushed); resuming at ReLU layer $first_relu")
+    end
+
     relu_layer_idx = 0
-    for (layer_idx, l2) in enumerate(nn2.layers)
+    for layer_idx in start_layer:length(nn2.layers)
+        l2 = nn2.layers[layer_idx]
         layer_type = string(typeof(l2))
 
         if occursin("Flatten", layer_type)
@@ -1161,14 +1238,14 @@ function compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
             # bounds (Source A) — only when loaded AND enabled: gating on
             # source_a_available is what makes --adv_std_zono_npre=false actually
             # ablate the N_pre contribution (it used to be a no-op here).
-            if source_a_available && relu_layer_idx <= length(n1_preact_up_bounds)
-                n1_up   = vec(Float64.(n1_preact_up_bounds[relu_layer_idx]))
-                n1_dn   = vec(Float64.(n1_preact_down_bounds[relu_layer_idx]))
-                # This pass is JOINT: n2_abs_* is intersected into both copies, so Source A has to
-                # hold for both. Take the envelope of the two copies' difference zonotopes — never
-                # one copy's, which would be unsound for the other. (Splitting this pass per copy
-                # is a separate change; here the envelope keeps it exactly as sound as before.)
-                (diff_up, diff_dn) = diff_bounds_envelope_at(relu_layer_idx)
+            if source_a_available && relu_layer_idx <= length(n1_pre_up_arr)
+                # Both terms belong to THIS copy: N_pre's pre-activation over this copy's input
+                # region, shifted by this copy's difference zonotope. The pass now runs once per
+                # copy, so the envelope the joint version needed is gone.
+                n1_up   = vec(Float64.(n1_pre_up_arr[relu_layer_idx]))
+                n1_dn   = vec(Float64.(n1_pre_dn_arr[relu_layer_idx]))
+                diff_up = vec(Float64.(diff_up_arr[relu_layer_idx]))
+                diff_dn = vec(Float64.(diff_dn_arr[relu_layer_idx]))
                 u_fromA = n1_up .+ diff_up
                 l_fromA = n1_dn .+ diff_dn
                 # Shape-tolerant intersection: only when lengths match.
@@ -1185,8 +1262,8 @@ function compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
             end
 
             # 3. Store per-ReLU-layer N2 absolute bounds (flat vectors)
-            push!(n2_abs_up_bounds,   copy(u_tight))
-            push!(n2_abs_down_bounds, copy(l_tight))
+            push!(out_up, copy(u_tight))
+            push!(out_dn, copy(l_tight))
 
             # Push the zonotope through the ReLU, with the tightened [l, u] as each neuron's box for the ReLU transformer.
             if zono_active
@@ -1227,7 +1304,35 @@ function compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
         end
     end
 
-    println("compute_n2_bounds_zonotope_with_n1_tighten: populated $(length(n2_abs_up_bounds)) ReLU layers")
+    # Hand the result to the copy this pass was run for.
+    if target == :clean
+        n2_abs_up_bounds_clean   = out_up
+        n2_abs_down_bounds_clean = out_dn
+    else
+        # A layer-count mismatch would shift every downstream relu_layer_idx lookup onto the
+        # neighbouring layer, so refuse the result rather than store it.
+        if length(out_up) != length(n2_abs_up_bounds_clean)
+            error("compute_n2_bounds_zonotope_with_n1_tighten: perturbed pass produced $(length(out_up)) " *
+                  "ReLU layers but the clean pass produced $(length(n2_abs_up_bounds_clean)); " *
+                  "the two passes must agree layer for layer")
+        end
+        # The clean box contains the perturbed region, so the clean pass's bounds are valid for
+        # the perturbed copy too. Intersecting makes the split monotone by construction: it can
+        # never come out looser than the single pass it replaces, whatever the zonotope's own
+        # approximations do at a given layer.
+        for li in eachindex(out_up)
+            cu = vec(Float64.(n2_abs_up_bounds_clean[li]))
+            cd = vec(Float64.(n2_abs_down_bounds_clean[li]))
+            if length(cu) == length(out_up[li])
+                out_up[li] .= min.(out_up[li], cu)
+                out_dn[li] .= max.(out_dn[li], cd)
+            end
+        end
+        n2_abs_up_bounds_pert   = out_up
+        n2_abs_down_bounds_pert = out_dn
+    end
+
+    println("compute_n2_bounds_zonotope_with_n1_tighten [$tag]: populated $(length(out_up)) ReLU layers")
 end
 
 # Conditional Triangle inputs: per-neuron perturbation-difference intervals + per-copy pre-activation bounds.
