@@ -216,6 +216,24 @@ function _prefix_bias_total(prefix, input_shape)
     return x
 end
 
+# Can the relocation map be folded into this network's affine prefix? The fold hands the layer loop
+# a FLAT zonotope at the first ReLU, and the loop can only carry that forward while everything from
+# there on is already 1-D. Two branches break it otherwise:
+#   * Conv2d propagates the interval state ONLY and leaves center/gens at the previous layer's
+#     size, so the next ReLU reads a stale zonotope (on MNIST conv1: 486 neurons vs 54).
+#   * Flatten skips its permutation once the state is flat, so every bound after it lands on the
+#     wrong neuron.
+# Both desynchronise the zonotope from the network — the first loudly, the second silently — so
+# fold only when neither layer type remains. True for fully-connected nets; false for every conv
+# net, which falls back to the pinned input box, the same bounds source as before the fold existed.
+function _fold_is_safe(nn, first_relu::Int)
+    for l in nn.layers[first_relu:end]
+        t = string(typeof(l))
+        (occursin("Conv", t) || occursin("Flatten", t)) && return false
+    end
+    return true
+end
+
 # Push a relocation map through an affine prefix and return the zonotope of A(Tx) over the input
 # box, bias-free. Writing x_i = mid_i + rad_i·η_i with η_i ∈ [-1,1] and g_i = A(T[:,i]):
 #     center[j] = Σ_i g_i[j]·mid_i,      gens[j, i] = g_i[j]·rad_i
@@ -740,9 +758,18 @@ function compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init
     # cancel in a difference), so the biases are added back once, explicitly, below.
     start_layer = 1
     if input_map !== nothing
-        first_relu = findfirst(l -> occursin("ReLU", string(typeof(l))), nn1.layers)
-        first_relu === nothing &&
+        fr = findfirst(l -> occursin("ReLU", string(typeof(l))), nn1.layers)
+        fr === nothing &&
             error("compute_diff_bounds_zonotope: input_map given but the network has no ReLU layer")
+        if !_fold_is_safe(nn1, fr)
+            println("  Zonotope: relocation map NOT folded — a Conv2d or Flatten follows the " *
+                    "first ReLU and the folded flat zonotope cannot be carried through it. " *
+                    "Falling back to the pinned input box, which is sound and still tightens.")
+            input_map = nothing
+        end
+    end
+    if input_map !== nothing
+        first_relu = findfirst(l -> occursin("ReLU", string(typeof(l))), nn1.layers)
         in_shape = size(I_pert_up_init)
         prefix1 = nn1.layers[1:first_relu-1]
         prefix2 = nn2.layers[1:first_relu-1]
@@ -1156,9 +1183,18 @@ function compute_n2_bounds_zonotope_with_n1_tighten(nn2, seed_lo, seed_hi;
     # _prefix_bias_total, since _folded_prefix_zonotope is bias-free.
     start_layer = 1
     if input_map !== nothing
-        first_relu = findfirst(l -> occursin("ReLU", string(typeof(l))), nn2.layers)
-        first_relu === nothing &&
+        fr = findfirst(l -> occursin("ReLU", string(typeof(l))), nn2.layers)
+        fr === nothing &&
             error("compute_n2_bounds_zonotope_with_n1_tighten: input_map given but the network has no ReLU layer")
+        if !_fold_is_safe(nn2, fr)
+            println("  Zonotope [$tag]: relocation map NOT folded — a Conv2d or Flatten follows " *
+                    "the first ReLU and the folded flat zonotope cannot be carried through it. " *
+                    "Falling back to the pinned input box, which is sound and still tightens.")
+            input_map = nothing
+        end
+    end
+    if input_map !== nothing
+        first_relu = findfirst(l -> occursin("ReLU", string(typeof(l))), nn2.layers)
         in_shape = size(seed_hi)
         prefix   = nn2.layers[1:first_relu-1]
         # The free variable under a folded map is x over the CLEAN box, not x': T already carries
