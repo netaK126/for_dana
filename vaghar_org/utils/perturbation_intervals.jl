@@ -332,8 +332,16 @@ end
 #             patch), so the caller can skip the second pass entirely instead of recomputing an
 #             identical answer.
 function perturbed_input_seed(perturbation::AbstractString, perturbation_size, in_shape, w::Int, h::Int, k::Int)
-    # Start from the input domain, NOT a hard-coded [0,1]: the HAR benchmark runs on [-1,1]^561.
-    lo, hi = input_domain_shaped(in_shape)
+    # Start from the SAME box the clean pass seeds from. source_b_seed_box mirrors the encoder's
+    # own v_in/v_x0 variable bounds, which is not always the raw input domain: it is the domain for
+    # linf/max/brightness but a hard [0,1] for contrast/occ/patch/translation/rotation, whose
+    # encoders bound their variables to [0,1] regardless. Seeding from input_domain_shaped instead
+    # would put the perturbed region OUTSIDE the clean one on a net whose domain is not [0,1] (the
+    # internet_nets_benchmarks path), and both the safety intersection in the absolute pass and
+    # abs_bounds_for's fallback to the clean pair assume perturbed ⊆ clean. Taking the base from
+    # here makes "the perturbed seed is the clean seed with the pinned coordinates zeroed" true by
+    # construction.
+    lo, hi = source_b_seed_box(perturbation, in_shape)
     lo = copy(Float64.(lo)); hi = copy(Float64.(hi))
 
     pinned = pinned_x0_indices(perturbation, perturbation_size, w, h, k)
