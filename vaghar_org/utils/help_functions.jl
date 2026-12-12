@@ -41,9 +41,18 @@ global relaxation_condition_count = 0
 # Retired relaxation's scoring choice (triangle area vs interval width) — unused.
 global relaxation_gap_area::Bool = false
 
-# The difference bounds [d_lo, d_hi]: per neuron, how far N's pre-activation can stray from N_pre's (computed by the difference zonotope).
-global relu_diff_up_bounds::Vector   = []
-global relu_diff_down_bounds::Vector = []
+# The difference zonotope's output, the paper's [d_lo, d_hi]: per neuron, how far N's pre-activation
+# can stray from N_pre's. ONE PAIR PER COPY, because the two copies are fed different inputs and the
+# drift ΔW * a_Npre depends on which inputs are reachable:
+#   _clean : computed over the clean copy's input region,     x  in the input box
+#   _pert  : computed over the perturbed copy's input region, x' = P(x, e)
+# _pert is left EMPTY when the two regions coincide (linf, brightness, contrast, patch) and when
+# loading a state dir written before the split; both cases then fall back to _clean for both copies,
+# which is the pre-split behaviour and is sound (the perturbed region is a subset of the clean one).
+global relu_diff_up_bounds_clean::Vector   = []
+global relu_diff_down_bounds_clean::Vector = []
+global relu_diff_up_bounds_pert::Vector    = []
+global relu_diff_down_bounds_pert::Vector  = []
 # N_pre's pre-activation bounds [l, u] per neuron; shifted by the difference bounds wherever N reuses them.
 global n1_preact_up_bounds::Vector   = []
 global n1_preact_down_bounds::Vector = []
@@ -138,6 +147,41 @@ end
 function clear_n2_abs_bounds()
     global n2_abs_up_bounds   = Array{Float64}[]
     global n2_abs_down_bounds = Array{Float64}[]
+end
+
+# Drop the perturbed copy's difference zonotope. Every path that does not fill it must call this,
+# or a stale array from an earlier model/perturbation leaks in through the module globals.
+function clear_pert_diff_bounds!()
+    global relu_diff_up_bounds_pert   = Array{Float64}[]
+    global relu_diff_down_bounds_pert = Array{Float64}[]
+end
+
+# The difference zonotope that applies to ONE copy. `version` is the encoder's network_version:
+# "org" = the clean copy, "perturbation" = the perturbed copy. Anything else (the retired
+# "n2_org"/"n2_pert" passes) deliberately gets the clean pair, which is valid for either copy.
+# Returns (up, down).
+function diff_bounds_for(version::AbstractString)
+    if version == "perturbation" && !isempty(relu_diff_up_bounds_pert)
+        return (relu_diff_up_bounds_pert, relu_diff_down_bounds_pert)
+    end
+    return (relu_diff_up_bounds_clean, relu_diff_down_bounds_clean)
+end
+
+# The envelope of both copies' difference zonotopes at one ReLU layer: the widest interval, so it
+# holds for EITHER copy. Any pass whose output is applied to both copies must use this rather than
+# diff_bounds_for — see compute_n2_bounds_zonotope_with_n1_tighten, whose bounds reach both copies.
+function diff_bounds_envelope_at(relu_layer_idx::Int)
+    up = vec(Float64.(relu_diff_up_bounds_clean[relu_layer_idx]))
+    dn = vec(Float64.(relu_diff_down_bounds_clean[relu_layer_idx]))
+    if !isempty(relu_diff_up_bounds_pert) && relu_layer_idx <= length(relu_diff_up_bounds_pert)
+        up_p = vec(Float64.(relu_diff_up_bounds_pert[relu_layer_idx]))
+        dn_p = vec(Float64.(relu_diff_down_bounds_pert[relu_layer_idx]))
+        if length(up_p) == length(up)
+            up = max.(up, up_p)
+            dn = min.(dn, dn_p)
+        end
+    end
+    return (up, dn)
 end
 
 function clear_n2_relaxed_counters!()
@@ -247,8 +291,8 @@ function apply_n1_var_hints!(m_n2, mode::VarHintMode,
     end
     @assert length(n1_var_names) == length(n1_var_values) "n1_var_names and n1_var_values length mismatch ($(length(n1_var_names)) vs $(length(n1_var_values)))"
     # prev_pgd needs diff bounds populated by load_n1_diff_bounds!.
-    if isempty(relu_diff_up_bounds) || isempty(relu_diff_down_bounds)
-        error("apply_n1_var_hints!: mode=$(var_hint_mode_label(mode)) requires relu_diff_*_bounds globals. " *
+    if isempty(relu_diff_up_bounds_clean) || isempty(relu_diff_down_bounds_clean)
+        error("apply_n1_var_hints!: mode=$(var_hint_mode_label(mode)) requires relu_diff_*_bounds_clean globals. " *
               "Ensure load_n1_diff_bounds! or compute_diff_bounds_* has run before Phase 2 MIP build.")
     end
     # Name → value lookup for N1's primal.
@@ -257,8 +301,8 @@ function apply_n1_var_hints!(m_n2, mode::VarHintMode,
         value_by_name[n1_var_names[i]] = n1_var_values[i]
     end
     # Number of ReLU layers per network copy; layers 1..K are the org copy,
-    # K+1..2K are the pert copy. Same diff bound applies to both copies.
-    K = length(relu_diff_up_bounds)
+    # K+1..2K are the pert copy. Each copy uses the difference zonotope of its own input region.
+    K = length(relu_diff_up_bounds_clean)
     applied = 0
     flipped = 0
     n2_binary_count = 0
@@ -305,13 +349,17 @@ function apply_n1_var_hints!(m_n2, mode::VarHintMode,
         else
             z1_preact = l_n1 / 2
         end
-        # The difference bounds are per network layer; layers 1..K are the clean copy and K+1..2K the perturbed copy, with the same bounds for both.
+        # The difference bounds are per network layer; layers 1..K are the clean copy and K+1..2K
+        # the perturbed copy. Each reads the difference zonotope of its OWN input region, so the
+        # hint's estimate of N's pre-activation is as tight as that copy allows.
         r = (layer <= K) ? layer : (layer - K)
         if r < 1 || r > K
             continue  # layer index out of diff-bound range; skip defensively
         end
-        diff_up_vec   = vec(relu_diff_up_bounds[r])
-        diff_down_vec = vec(relu_diff_down_bounds[r])
+        (d_up_arr, d_dn_arr) = diff_bounds_for(layer <= K ? "org" : "perturbation")
+        r <= length(d_up_arr) || continue
+        diff_up_vec   = vec(d_up_arr[r])
+        diff_down_vec = vec(d_dn_arr[r])
         if neuron < 1 || neuron > length(diff_up_vec)
             continue
         end

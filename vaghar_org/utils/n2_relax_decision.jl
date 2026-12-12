@@ -1,5 +1,6 @@
 # The Conditional Triangle's decision: for every neuron, score each copy's triangle-gap area on its tightened bounds and
-# record which copies to relax — both when both areas are <= tau, only the smaller-area copy when just it is, neither otherwise.
+# record which copies to relax — both when both areas are <= tau/2 (or <= tau when only one copy is unstable, since then
+# there is a single triangle to pay for), only the smaller-area copy when just one area is <= tau, neither otherwise.
 # The scoring uses exactly the bounds the encoder will use when emitting the triangle, so the triangle always contains the
 # exact ReLU on the same [l, u] — which is why delta_relaxed >= delta_exact. Fills n2_relax_decision, consulted by relu().
 # ────────────────────────────────────────────────────────────────────────────
@@ -13,11 +14,11 @@ function compute_n2_relax_decision!(threshold::Real)
     end
 
     # Layer count and per-layer neuron counts, taken from whichever bound arrays this mode has: the difference bounds (transfer) or the zonotope bounds (no transfer).
-    bounds_for_shape = !isempty(relu_diff_up_bounds) ? relu_diff_up_bounds :
+    bounds_for_shape = !isempty(relu_diff_up_bounds_clean) ? relu_diff_up_bounds_clean :
                        (!isempty(n2_abs_up_bounds)   ? n2_abs_up_bounds   : nothing)
     if bounds_for_shape === nothing
         println("compute_n2_relax_decision!: no shape source available " *
-                "(relu_diff_up_bounds and n2_abs_up_bounds both empty) — " *
+                "(relu_diff_up_bounds_clean and n2_abs_up_bounds both empty) — " *
                 "skipping decision precompute")
         return
     end
@@ -72,10 +73,13 @@ function compute_n2_relax_decision!(threshold::Real)
             g_org  = _tri_gap(l_org,  u_org)
             g_pert = _tri_gap(l_pert, u_pert)
 
-            # Tiered decision. Stable copies (gap == 0) are eligible for
-            # the "relax" branch trivially, but relu() short-circuits them
+            # Tiered decision. Relaxing both copies introduces two triangles at once, so
+            # that tier splits tau between them; when only one copy is unstable there is a
+            # single triangle to pay for and it gets the whole tau. Stable copies (gap == 0)
+            # are eligible for the "relax" branch trivially, but relu() short-circuits them
             # before the triangle path, so marking them true is harmless.
-            if max(g_org, g_pert) <= threshold
+            budget = (!stable_org && !stable_pert) ? threshold / 2.0 : threshold
+            if max(g_org, g_pert) <= budget
                 relax_org, relax_pert = true, true
                 n_both += 1
             elseif min(g_org, g_pert) <= threshold

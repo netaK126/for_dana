@@ -114,15 +114,22 @@ With `arithmetic=true` (--arithmetic_transfer_bounds) both files carry the
 function save_n1_diff_bounds(state_dir::String; arithmetic::Bool=false)
     mkpath(state_dir)
     sfx = diff_bounds_suffix(arithmetic)
+    # A 4-tuple: both copies' difference zonotopes. The perturbed pair is empty whenever the two
+    # copies share an input region (linf, brightness, contrast, patch) or the arithmetic pass ran.
     serialize(joinpath(state_dir, "diff_bounds$(sfx).bin"),
-             (relu_diff_up_bounds, relu_diff_down_bounds))
+             (relu_diff_up_bounds_clean, relu_diff_down_bounds_clean,
+              relu_diff_up_bounds_pert,  relu_diff_down_bounds_pert))
+    split_note = isempty(relu_diff_up_bounds_pert) ?
+        "one zonotope (both copies share an input region)" :
+        "two zonotopes (clean + perturbed)"
     if !isempty(n1_preact_up_bounds)
         serialize(joinpath(state_dir, "n1_preact_bounds$(sfx).bin"),
                   (n1_preact_up_bounds, n1_preact_down_bounds))
-        println("save_n1_diff_bounds: saved $(length(relu_diff_up_bounds)) ReLU layers " *
-                "(+ n1_preact_bounds$(sfx).bin) to $state_dir")
+        println("save_n1_diff_bounds: saved $(length(relu_diff_up_bounds_clean)) ReLU layers, " *
+                "$split_note (+ n1_preact_bounds$(sfx).bin) to $state_dir")
     else
-        println("save_n1_diff_bounds: saved $(length(relu_diff_up_bounds)) ReLU layers to $state_dir")
+        println("save_n1_diff_bounds: saved $(length(relu_diff_up_bounds_clean)) ReLU layers, " *
+                "$split_note to $state_dir")
     end
 end
 
@@ -158,7 +165,8 @@ carry the `_arithTransfer` suffix, i.e. the bounds Phase 1 computed with plain
 interval arithmetic are loaded instead of the zonotope ones.
 """
 function load_n1_diff_bounds!(state_dir::String; require_preact::Bool=false, arithmetic::Bool=false)
-    global relu_diff_up_bounds, relu_diff_down_bounds
+    global relu_diff_up_bounds_clean, relu_diff_down_bounds_clean
+    global relu_diff_up_bounds_pert,  relu_diff_down_bounds_pert
     global n1_preact_up_bounds, n1_preact_down_bounds
     sfx = diff_bounds_suffix(arithmetic)
     diff_path = joinpath(state_dir, "diff_bounds$(sfx).bin")
@@ -168,18 +176,30 @@ function load_n1_diff_bounds!(state_dir::String; require_preact::Bool=false, ari
             " (found $(basename(other_path)): this state dir was built with --arithmetic_transfer_bounds $(!arithmetic) — pass the same value here, or re-run Phase 1 with --arithmetic_transfer_bounds $(arithmetic))" : ""
         error("load_n1_diff_bounds!: mandatory file missing: $diff_path — re-run Phase 1 on this state dir$hint")
     end
-    relu_diff_up_bounds, relu_diff_down_bounds = deserialize(diff_path)
+    # Two independent axes here: the file is chosen by SUFFIX (zonotope vs arithmetic), and its
+    # arity says whether it predates the clean/perturbed split. Branch on arity within whichever
+    # file the suffix selected; never infer one axis from the other.
+    loaded = deserialize(diff_path)
+    if length(loaded) == 4
+        relu_diff_up_bounds_clean, relu_diff_down_bounds_clean,
+            relu_diff_up_bounds_pert, relu_diff_down_bounds_pert = loaded
+    else
+        relu_diff_up_bounds_clean, relu_diff_down_bounds_clean = loaded
+        clear_pert_diff_bounds!()
+        println("load_n1_diff_bounds!: $(basename(diff_path)) predates the clean/perturbed split " *
+                "— using one difference zonotope for both copies, as before")
+    end
     preact_path = joinpath(state_dir, "n1_preact_bounds$(sfx).bin")
     if isfile(preact_path)
         n1_preact_up_bounds, n1_preact_down_bounds = deserialize(preact_path)
-        println("load_n1_diff_bounds!: loaded $(length(relu_diff_up_bounds)) ReLU layers " *
+        println("load_n1_diff_bounds!: loaded $(length(relu_diff_up_bounds_clean)) ReLU layers " *
                 "(+ $(basename(preact_path))) from $state_dir")
     elseif require_preact
         error("load_n1_diff_bounds!: mandatory file missing: $preact_path — required when --adv_std_zono_bounds is active (Source B). Re-run Phase 1 with zono-bound extraction, or disable --adv_std_zono_bounds.")
     else
         n1_preact_up_bounds   = Array{Float64}[]
         n1_preact_down_bounds = Array{Float64}[]
-        println("load_n1_diff_bounds!: loaded $(length(relu_diff_up_bounds)) ReLU layers from $state_dir " *
+        println("load_n1_diff_bounds!: loaded $(length(relu_diff_up_bounds_clean)) ReLU layers from $state_dir " *
                 "(no $(basename(preact_path)); --adv_std_zono_bounds disabled, so not required)")
     end
 end

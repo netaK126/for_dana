@@ -1044,6 +1044,9 @@ function main_advanced_standard_n1(args, dataset, model_name, model_path, pertur
             # Difference bounds: bound, per neuron, how far N's pre-activation can stray from
             # N_pre's ([d_lo, d_hi]) — difference zonotope by default, plain interval arithmetic
             # when --arithmetic_transfer_bounds is true.
+            # These are module globals; start from a clean slate so no perturbed-copy array from
+            # an earlier build can survive into a path that does not fill it.
+            clear_pert_diff_bounds!()
             if use_arith_bounds
                 # Reuse the Ln1/Un1 an earlier run already saved (mode-independent:
                 # the preact recurrence is plain interval arithmetic in both modes).
@@ -1062,8 +1065,27 @@ function main_advanced_standard_n1(args, dataset, model_name, model_path, pertur
                 compute_diff_and_comp_bounds(nn1, nn2, I_pert_up_init, I_pert_down_init;
                                              saved_n1_preact=saved_preact)
             else
-                println("Advanced-standard-N1: computing zonotope diff bounds between N1 and N2...")
-                compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init)
+                # One difference zonotope PER COPY. The drift N_pre→N is driven by
+                # ΔW * a_Npre, whose size depends on which inputs are reachable — and the
+                # perturbed copy is fed x' = P(x,e), not x. For occ/translation/rotation the
+                # encoder pins part of x' to 0, so the perturbed copy's drift is strictly
+                # smaller; for the rest the two regions coincide and one pass covers both.
+                println("Advanced-standard-N1: computing zonotope diff bounds between N1 and N2 (clean copy)...")
+                compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init;
+                                             target=:clean)
+                p_lo, p_hi, geo_map, pert_differs =
+                    perturbed_input_seed(perturbation, perturbation_size, size(input_dummy), w, h, k)
+                if pert_differs
+                    println("Advanced-standard-N1: computing zonotope diff bounds (perturbed copy" *
+                            (geo_map === nothing ? "" : ", relocation map folded into the first layer") * ")...")
+                    compute_diff_bounds_zonotope(nn1, nn2, I_pert_up_init, I_pert_down_init;
+                                                 seed_lo=p_lo, seed_hi=p_hi,
+                                                 input_map=geo_map, target=:pert)
+                else
+                    clear_pert_diff_bounds!()
+                    println("Advanced-standard-N1: perturbed input region equals the clean one " *
+                            "($perturbation) — one difference zonotope covers both copies")
+                end
             end
             # If this folder already has saved difference bounds for THIS mode (from an earlier,
             # interrupted run), keep them: recomputing in the same mode gives the same numbers, and
